@@ -1,0 +1,1160 @@
+name: ms-upstream
+
+# Weekly: rebase the fork commits onto upstream master, test, let an agent fix
+# conflicts and failures for up to three rounds, and open (or refresh) the sync
+# PR. Approving that PR lands it (ms-sync-land.yml); this workflow never lands.
+#
+# Every job either runs upstream code with no secret and no token (rebase runs
+# only git; test-N builds and tests), or holds one secret and runs no upstream
+# code (fix-N: the Claude token, in environment ms-agent; publish: the push
+# token, in environment ms-land). Jobs hand ms/sync on as a git bundle.
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Stop before publish (no push, no PR)
+        type: boolean
+        default: false
+      retest_sha:
+        description: Only test this ms/sync commit (sent by ms-sync-signal after a push)
+        type: string
+        default: ""
+      source:
+        description: Sync this fork branch instead of the newest mattstack/* (for testing the fix rounds)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-upstream
+  cancel-in-progress: false
+
+env:
+  REPO: ${{ github.repository }}
+  UPSTREAM: https://github.com/herdrdev/herdr.git
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    outputs:
+      action: ${{ steps.find.outputs.action }}
+      source: ${{ steps.find.outputs.source }}
+      source_sha: ${{ steps.find.outputs.source_sha }}
+      old_base: ${{ steps.find.outputs.old_base }}
+      new_base: ${{ steps.find.outputs.new_base }}
+      old_version: ${{ steps.find.outputs.old_version }}
+      new_version: ${{ steps.find.outputs.new_version }}
+      target: ${{ steps.find.outputs.target }}
+      pr: ${{ steps.find.outputs.pr }}
+      sync_head: ${{ steps.find.outputs.sync_head }}
+      retest_sha: ${{ steps.find.outputs.retest_sha }}
+    steps:
+      # The fork's own scripts, from the commit this workflow runs from: never
+      # from the sync tree, which upstream and the agent can change.
+      - name: Fork tooling
+        run: |
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+
+      - name: Decide what this run does
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETEST_SHA: ${{ inputs.retest_sha }}
+          SOURCE_OVERRIDE: ${{ inputs.source }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RETEST_SHA" ]; then
+            [[ "$RETEST_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::retest_sha is not a full commit sha"; exit 1; }
+            # The same evidence ms/land-check.sh accepts: a successful run of this
+            # workflow on the default branch.
+            tested=0
+            while IFS=$'\t' read -r run_id run_branch; do
+              [ -n "$run_id" ] && [ "$run_branch" = "$DEFAULT_BRANCH" ] || continue
+              run="$(gh api "repos/$REPO/actions/runs/$run_id" --jq '[.conclusion, .path] | @tsv')" || continue
+              [ "$run" = $'success\t.github/workflows/ms-upstream.yml' ] && { tested=1; break; }
+            done < <(gh api "repos/$REPO/actions/artifacts?name=tested-$RETEST_SHA" \
+              --jq '.artifacts[] | select(.expired | not) | [.workflow_run.id, .workflow_run.head_branch] | @tsv')
+            if [ "$tested" != 0 ]; then
+              printf 'action=none\nreason=%s already passed its tests\n' "${RETEST_SHA:0:8}" > find.out
+            else
+              # The guard needs the base the PR was built from: the marker
+              # ms/sync-pr.sh wrote on the body's first line.
+              marker="$(gh pr list -R "$REPO" --head ms/sync --state open --json body,isCrossRepository \
+                --jq '[.[] | select(.isCrossRepository | not)][0].body // "" | split("\n")[0]')"
+              marker="${marker%$'\r'}"
+              re='^<!-- ms-sync source=[^ ]+ source_sha=([0-9a-f]{40}) new_base=([0-9a-f]{40}) target=[^ ]+ head=[^ ]+ -->$'
+              [[ "$marker" =~ $re ]] || { echo "::error::no open sync PR with an ms-sync marker to retest against"; exit 1; }
+              printf 'action=retest\nreason=retest %s\nretest_sha=%s\nsource_sha=%s\nnew_base=%s\n' \
+                "${RETEST_SHA:0:8}" "$RETEST_SHA" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" > find.out
+            fi
+          else
+            REPO_URL="https://github.com/$REPO.git" UPSTREAM_URL="$UPSTREAM" "$RUNNER_TEMP/trusted/ms/sync-find.sh" > find.out
+          fi
+          cat find.out
+          cat find.out >> "$GITHUB_OUTPUT"
+          if grep -qx 'action=skip' find.out; then
+            pr="$(sed -n 's/^pr=//p' find.out)"
+            gh pr comment "$pr" -R "$REPO" --body "This week's upstream sync left this PR alone: \`ms/sync\` has commits the workflow did not write. Finish it by hand, or close it to let next Monday's run start over."
+          fi
+          sed -n 's/^reason=//p' find.out >> "$GITHUB_STEP_SUMMARY"
+
+  # Runs only git, on a fresh clone. A conflict leaves the rebase stopped and
+  # hands the whole repo to fix-1; a clean rebase hands on a bundle.
+  rebase:
+    needs: find
+    if: needs.find.outputs.action == 'sync'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    outputs:
+      code: ${{ steps.rebase.outputs.code }}
+    steps:
+      # The fork's own scripts, from the commit this workflow runs from: never
+      # from the sync tree, which upstream and the agent can change.
+      - name: Fork tooling
+        run: |
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+
+      - name: Rebase onto upstream master
+        id: rebase
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          git clone -q "https://github.com/$REPO.git" .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+          git switch -q -C "$SOURCE" "$SOURCE_SHA"
+          code=0
+          "$RUNNER_TEMP/trusted/ms/rebase-onto.sh" --branch ms/sync --keep-stopped "$NEW_BASE" || code=$?
+          mkdir -p "$RUNNER_TEMP/out"
+          case "$code" in
+            0) git bundle create -q "$RUNNER_TEMP/out/sync-0.bundle" ms/sync "^$NEW_BASE" ;;
+            3) tar -cf "$RUNNER_TEMP/out/stopped.tar" . ;;
+            *) exit "$code" ;;
+          esac
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.rebase.outputs.code == '0'
+        with:
+          name: sync-0
+          path: ${{ runner.temp }}/out/sync-0.bundle
+          retention-days: 7
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.rebase.outputs.code == '3'
+        with:
+          name: stopped
+          path: ${{ runner.temp }}/out/stopped.tar
+          retention-days: 7
+
+  # Runs upstream's build and tests, so it gets no secret and no token scope.
+  # It always succeeds as a job: pass or fail is its result output, so a
+  # failure leads to the next fix round instead of failing the run.
+  test-0:
+    needs: [find, rebase]
+    if: ${{ !cancelled() && ((needs.rebase.result == 'success' && needs.rebase.outputs.code == '0') || needs.find.outputs.action == 'retest') }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions: {}
+    outputs:
+      result: ${{ steps.test.outputs.result }}
+      sha: ${{ steps.get.outputs.sha }}
+      tree: ${{ steps.get.outputs.tree }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: needs.find.outputs.action == 'sync'
+        with:
+          name: sync-0
+          path: ${{ runner.temp }}/in
+
+      # The guard runs here, before any upstream code: tested-<sha> then also
+      # means the fork commits and tooling match the source.
+      - name: Get the sync branch
+        id: get
+        env:
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          RETEST_SHA: ${{ needs.find.outputs.retest_sha }}
+        run: |
+          set -euo pipefail
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+          if [ -n "$RETEST_SHA" ]; then
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q origin "$RETEST_SHA"
+            git switch -q -C ms/sync "$RETEST_SHA"
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            OLD_BASE="$(git merge-base "$SOURCE_SHA" "$NEW_BASE")"
+          else
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            git bundle verify -q "$RUNNER_TEMP/in/sync-0.bundle"
+            git fetch -q "$RUNNER_TEMP/in/sync-0.bundle" "ms/sync:refs/heads/ms/sync"
+            git switch -q ms/sync
+          fi
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+
+      - name: Test
+        id: test
+        env:
+          BASE: ${{ needs.find.outputs.new_base }}
+          SHA: ${{ steps.get.outputs.sha }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"; logs="$RUNNER_TEMP/logs"
+          mkdir -p "$out" "$logs"
+          failed=(); failed_logs=()
+          # The format check reads the worktree, so it runs before the tests can
+          # change it.
+          if ! ms/sync-check.sh fmt "$BASE" > "$logs/fmt.log" 2>&1; then
+            failed+=("ms/sync-check.sh fmt $BASE"); failed_logs+=("$logs/fmt.log")
+          fi
+          # Upstream's own macOS CI skips the live handoff tests.
+          if ! cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)' > "$logs/nextest.log" 2>&1; then
+            failed+=("cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)'"); failed_logs+=("$logs/nextest.log")
+          fi
+          tail -40 "$logs/nextest.log"
+          for t in ms/tests/*.sh; do
+            log="$logs/$(basename "$t" .sh).log"
+            if ! bash "$t" > "$log" 2>&1; then failed+=("bash $t"); failed_logs+=("$log"); fi
+          done
+          # What passed must be the recorded tree, not one the tests rewrote.
+          git status --porcelain --untracked-files=no > "$logs/dirty.log"
+          if [ -s "$logs/dirty.log" ]; then
+            failed+=("the tests changed tracked files"); failed_logs+=("$logs/dirty.log")
+          fi
+          {
+            if [ "${#failed[@]}" -eq 0 ]; then
+              echo "All tests passed on $SHA."
+            else
+              echo "Failed on $SHA:"
+              printf -- '- %s\n' "${failed[@]}"
+              echo
+              grep -E '^[[:space:]]+(FAIL|TIMEOUT|SIGSEGV|SIGABRT)[[:space:]]' "$logs/nextest.log" | sort -u || true
+              for i in "${!failed[@]}"; do
+                echo
+                echo "== ${failed[$i]} (last 200 lines) =="
+                tail -200 "${failed_logs[$i]}"
+              done
+            fi
+          } > "$out/errors-0.txt"
+          if [ "${#failed[@]}" -eq 0 ]; then
+            echo "$SHA" > "$out/tested"
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+          head -20 "$out/errors-0.txt"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && steps.test.outputs.result != '' }}
+        with:
+          name: errors-0
+          path: ${{ runner.temp }}/out/errors-0.txt
+          retention-days: 30
+
+      # ms/land-check.sh lands only a head with this artifact from a
+      # successful run of this workflow on the default branch.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.test.outputs.result == 'pass'
+        with:
+          name: tested-${{ steps.get.outputs.sha }}
+          path: ${{ runner.temp }}/out/tested
+          retention-days: 30
+
+  # Holds only the Claude token and runs no upstream code: the agent can read,
+  # edit and run a fixed set of git subcommands, nothing that builds, tests
+  # or reaches the network, and it cannot write into .git. Git hooks and
+  # other config that runs programs are forced off for every git call here.
+  fix-1:
+    needs: [find, rebase, test-0]
+    if: ${{ !cancelled() && needs.find.outputs.action == 'sync' && ((needs.rebase.result == 'success' && needs.rebase.outputs.code == '3') || needs.test-0.outputs.result == 'fail') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ms-agent
+    permissions:
+      contents: read
+    env:
+      GIT_CONFIG_COUNT: "4"
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
+      GIT_CONFIG_KEY_1: core.fsmonitor
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: commit.gpgsign
+      GIT_CONFIG_VALUE_2: "false"
+      GIT_CONFIG_KEY_3: core.pager
+      GIT_CONFIG_VALUE_3: cat
+      GIT_EDITOR: "true"
+      GIT_SEQUENCE_EDITOR: "true"
+    steps:
+      # The fork's own scripts, from the commit this workflow runs from: never
+      # from the sync tree, which upstream and the agent can change.
+      - name: Fork tooling
+        run: |
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: (needs.rebase.result == 'success' && needs.rebase.outputs.code == '3')
+        with:
+          name: stopped
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: (needs.rebase.result == 'success' && needs.rebase.outputs.code == '0')
+        with:
+          name: sync-0
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: (needs.rebase.result == 'success' && needs.rebase.outputs.code == '0')
+        with:
+          name: errors-0
+          path: ${{ runner.temp }}/in
+
+      - name: Get the sync branch
+        id: get
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/in/stopped.tar" ]; then
+            tar -xf "$RUNNER_TEMP/in/stopped.tar" -C .
+            echo "mode=conflict" >> "$GITHUB_OUTPUT"
+          else
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            git bundle verify -q "$RUNNER_TEMP/in/sync-0.bundle"
+            git fetch -q "$RUNNER_TEMP/in/sync-0.bundle" "ms/sync:refs/heads/ms/sync"
+            git switch -q ms/sync
+            echo "mode=failure" >> "$GITHUB_OUTPUT"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          echo .ms-notes.md >> .git/info/exclude
+
+      - name: Install the Claude CLI
+        run: npm install -g --no-fund --no-audit @anthropic-ai/claude-code@2.1.326
+
+      - name: Run the agent
+        env:
+          # ms/sync-agent.sh hands it to the CLI alone, never to git.
+          MS_CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          DISABLE_AUTOUPDATER: "1"
+          MODE: ${{ steps.get.outputs.mode }}
+          ERRORS: ${{ runner.temp }}/in/errors-0.txt
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: PROMPT="$RUNNER_TEMP/trusted/ms/sync-agent-prompt.md" "$RUNNER_TEMP/trusted/ms/sync-agent.sh" "$MODE"
+
+      - name: Save the agent's notes
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          if [ -f .ms-notes.md ] && [ ! -L .ms-notes.md ]; then cp .ms-notes.md "$RUNNER_TEMP/out/notes-1.md"
+          else echo "- The agent wrote no notes." > "$RUNNER_TEMP/out/notes-1.md"; fi
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: notes-1
+          path: ${{ runner.temp }}/out/notes-1.md
+          retention-days: 30
+
+      - name: Check what the agent left
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [ ! -d .git/rebase-merge ] && [ ! -d .git/rebase-apply ] || fail "a rebase is still in progress"
+          [ "$(git symbolic-ref --short HEAD)" = ms/sync ] || fail "ms/sync is not checked out"
+          [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "the agent left uncommitted changes"
+          ! git ls-files --error-unmatch .ms-notes.md >/dev/null 2>&1 || fail "the agent committed .ms-notes.md"
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+          git bundle create -q "$RUNNER_TEMP/out/sync-1.bundle" ms/sync "^$NEW_BASE"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sync-1
+          path: ${{ runner.temp }}/out/sync-1.bundle
+          retention-days: 7
+
+  test-1:
+    needs: [find, fix-1]
+    if: ${{ !cancelled() && needs.fix-1.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions: {}
+    outputs:
+      result: ${{ steps.test.outputs.result }}
+      sha: ${{ steps.get.outputs.sha }}
+      tree: ${{ steps.get.outputs.tree }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: needs.find.outputs.action == 'sync'
+        with:
+          name: sync-1
+          path: ${{ runner.temp }}/in
+
+      # The guard runs here, before any upstream code: tested-<sha> then also
+      # means the fork commits and tooling match the source.
+      - name: Get the sync branch
+        id: get
+        env:
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          RETEST_SHA: ${{ needs.find.outputs.retest_sha }}
+        run: |
+          set -euo pipefail
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+          if [ -n "$RETEST_SHA" ]; then
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q origin "$RETEST_SHA"
+            git switch -q -C ms/sync "$RETEST_SHA"
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            OLD_BASE="$(git merge-base "$SOURCE_SHA" "$NEW_BASE")"
+          else
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            git bundle verify -q "$RUNNER_TEMP/in/sync-1.bundle"
+            git fetch -q "$RUNNER_TEMP/in/sync-1.bundle" "ms/sync:refs/heads/ms/sync"
+            git switch -q ms/sync
+          fi
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+
+      - name: Test
+        id: test
+        env:
+          BASE: ${{ needs.find.outputs.new_base }}
+          SHA: ${{ steps.get.outputs.sha }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"; logs="$RUNNER_TEMP/logs"
+          mkdir -p "$out" "$logs"
+          failed=(); failed_logs=()
+          # The format check reads the worktree, so it runs before the tests can
+          # change it.
+          if ! ms/sync-check.sh fmt "$BASE" > "$logs/fmt.log" 2>&1; then
+            failed+=("ms/sync-check.sh fmt $BASE"); failed_logs+=("$logs/fmt.log")
+          fi
+          # Upstream's own macOS CI skips the live handoff tests.
+          if ! cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)' > "$logs/nextest.log" 2>&1; then
+            failed+=("cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)'"); failed_logs+=("$logs/nextest.log")
+          fi
+          tail -40 "$logs/nextest.log"
+          for t in ms/tests/*.sh; do
+            log="$logs/$(basename "$t" .sh).log"
+            if ! bash "$t" > "$log" 2>&1; then failed+=("bash $t"); failed_logs+=("$log"); fi
+          done
+          # What passed must be the recorded tree, not one the tests rewrote.
+          git status --porcelain --untracked-files=no > "$logs/dirty.log"
+          if [ -s "$logs/dirty.log" ]; then
+            failed+=("the tests changed tracked files"); failed_logs+=("$logs/dirty.log")
+          fi
+          {
+            if [ "${#failed[@]}" -eq 0 ]; then
+              echo "All tests passed on $SHA."
+            else
+              echo "Failed on $SHA:"
+              printf -- '- %s\n' "${failed[@]}"
+              echo
+              grep -E '^[[:space:]]+(FAIL|TIMEOUT|SIGSEGV|SIGABRT)[[:space:]]' "$logs/nextest.log" | sort -u || true
+              for i in "${!failed[@]}"; do
+                echo
+                echo "== ${failed[$i]} (last 200 lines) =="
+                tail -200 "${failed_logs[$i]}"
+              done
+            fi
+          } > "$out/errors-1.txt"
+          if [ "${#failed[@]}" -eq 0 ]; then
+            echo "$SHA" > "$out/tested"
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+          head -20 "$out/errors-1.txt"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && steps.test.outputs.result != '' }}
+        with:
+          name: errors-1
+          path: ${{ runner.temp }}/out/errors-1.txt
+          retention-days: 30
+
+      # ms/land-check.sh lands only a head with this artifact from a
+      # successful run of this workflow on the default branch.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.test.outputs.result == 'pass'
+        with:
+          name: tested-${{ steps.get.outputs.sha }}
+          path: ${{ runner.temp }}/out/tested
+          retention-days: 30
+
+  fix-2:
+    needs: [find, test-1]
+    if: ${{ !cancelled() && needs.test-1.outputs.result == 'fail' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ms-agent
+    permissions:
+      contents: read
+    env:
+      GIT_CONFIG_COUNT: "4"
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
+      GIT_CONFIG_KEY_1: core.fsmonitor
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: commit.gpgsign
+      GIT_CONFIG_VALUE_2: "false"
+      GIT_CONFIG_KEY_3: core.pager
+      GIT_CONFIG_VALUE_3: cat
+      GIT_EDITOR: "true"
+      GIT_SEQUENCE_EDITOR: "true"
+    steps:
+      # The fork's own scripts, from the commit this workflow runs from: never
+      # from the sync tree, which upstream and the agent can change.
+      - name: Fork tooling
+        run: |
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sync-1
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: errors-1
+          path: ${{ runner.temp }}/in
+
+      - name: Get the sync branch
+        id: get
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/in/stopped.tar" ]; then
+            tar -xf "$RUNNER_TEMP/in/stopped.tar" -C .
+            echo "mode=conflict" >> "$GITHUB_OUTPUT"
+          else
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            git bundle verify -q "$RUNNER_TEMP/in/sync-1.bundle"
+            git fetch -q "$RUNNER_TEMP/in/sync-1.bundle" "ms/sync:refs/heads/ms/sync"
+            git switch -q ms/sync
+            echo "mode=failure" >> "$GITHUB_OUTPUT"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          echo .ms-notes.md >> .git/info/exclude
+
+      - name: Install the Claude CLI
+        run: npm install -g --no-fund --no-audit @anthropic-ai/claude-code@2.1.326
+
+      - name: Run the agent
+        env:
+          # ms/sync-agent.sh hands it to the CLI alone, never to git.
+          MS_CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          DISABLE_AUTOUPDATER: "1"
+          MODE: ${{ steps.get.outputs.mode }}
+          ERRORS: ${{ runner.temp }}/in/errors-1.txt
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: PROMPT="$RUNNER_TEMP/trusted/ms/sync-agent-prompt.md" "$RUNNER_TEMP/trusted/ms/sync-agent.sh" "$MODE"
+
+      - name: Save the agent's notes
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          if [ -f .ms-notes.md ] && [ ! -L .ms-notes.md ]; then cp .ms-notes.md "$RUNNER_TEMP/out/notes-2.md"
+          else echo "- The agent wrote no notes." > "$RUNNER_TEMP/out/notes-2.md"; fi
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: notes-2
+          path: ${{ runner.temp }}/out/notes-2.md
+          retention-days: 30
+
+      - name: Check what the agent left
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [ ! -d .git/rebase-merge ] && [ ! -d .git/rebase-apply ] || fail "a rebase is still in progress"
+          [ "$(git symbolic-ref --short HEAD)" = ms/sync ] || fail "ms/sync is not checked out"
+          [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "the agent left uncommitted changes"
+          ! git ls-files --error-unmatch .ms-notes.md >/dev/null 2>&1 || fail "the agent committed .ms-notes.md"
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+          git bundle create -q "$RUNNER_TEMP/out/sync-2.bundle" ms/sync "^$NEW_BASE"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sync-2
+          path: ${{ runner.temp }}/out/sync-2.bundle
+          retention-days: 7
+
+  test-2:
+    needs: [find, fix-2]
+    if: ${{ !cancelled() && needs.fix-2.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions: {}
+    outputs:
+      result: ${{ steps.test.outputs.result }}
+      sha: ${{ steps.get.outputs.sha }}
+      tree: ${{ steps.get.outputs.tree }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: needs.find.outputs.action == 'sync'
+        with:
+          name: sync-2
+          path: ${{ runner.temp }}/in
+
+      # The guard runs here, before any upstream code: tested-<sha> then also
+      # means the fork commits and tooling match the source.
+      - name: Get the sync branch
+        id: get
+        env:
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          RETEST_SHA: ${{ needs.find.outputs.retest_sha }}
+        run: |
+          set -euo pipefail
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+          if [ -n "$RETEST_SHA" ]; then
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q origin "$RETEST_SHA"
+            git switch -q -C ms/sync "$RETEST_SHA"
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            OLD_BASE="$(git merge-base "$SOURCE_SHA" "$NEW_BASE")"
+          else
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            git bundle verify -q "$RUNNER_TEMP/in/sync-2.bundle"
+            git fetch -q "$RUNNER_TEMP/in/sync-2.bundle" "ms/sync:refs/heads/ms/sync"
+            git switch -q ms/sync
+          fi
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+
+      - name: Test
+        id: test
+        env:
+          BASE: ${{ needs.find.outputs.new_base }}
+          SHA: ${{ steps.get.outputs.sha }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"; logs="$RUNNER_TEMP/logs"
+          mkdir -p "$out" "$logs"
+          failed=(); failed_logs=()
+          # The format check reads the worktree, so it runs before the tests can
+          # change it.
+          if ! ms/sync-check.sh fmt "$BASE" > "$logs/fmt.log" 2>&1; then
+            failed+=("ms/sync-check.sh fmt $BASE"); failed_logs+=("$logs/fmt.log")
+          fi
+          # Upstream's own macOS CI skips the live handoff tests.
+          if ! cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)' > "$logs/nextest.log" 2>&1; then
+            failed+=("cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)'"); failed_logs+=("$logs/nextest.log")
+          fi
+          tail -40 "$logs/nextest.log"
+          for t in ms/tests/*.sh; do
+            log="$logs/$(basename "$t" .sh).log"
+            if ! bash "$t" > "$log" 2>&1; then failed+=("bash $t"); failed_logs+=("$log"); fi
+          done
+          # What passed must be the recorded tree, not one the tests rewrote.
+          git status --porcelain --untracked-files=no > "$logs/dirty.log"
+          if [ -s "$logs/dirty.log" ]; then
+            failed+=("the tests changed tracked files"); failed_logs+=("$logs/dirty.log")
+          fi
+          {
+            if [ "${#failed[@]}" -eq 0 ]; then
+              echo "All tests passed on $SHA."
+            else
+              echo "Failed on $SHA:"
+              printf -- '- %s\n' "${failed[@]}"
+              echo
+              grep -E '^[[:space:]]+(FAIL|TIMEOUT|SIGSEGV|SIGABRT)[[:space:]]' "$logs/nextest.log" | sort -u || true
+              for i in "${!failed[@]}"; do
+                echo
+                echo "== ${failed[$i]} (last 200 lines) =="
+                tail -200 "${failed_logs[$i]}"
+              done
+            fi
+          } > "$out/errors-2.txt"
+          if [ "${#failed[@]}" -eq 0 ]; then
+            echo "$SHA" > "$out/tested"
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+          head -20 "$out/errors-2.txt"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && steps.test.outputs.result != '' }}
+        with:
+          name: errors-2
+          path: ${{ runner.temp }}/out/errors-2.txt
+          retention-days: 30
+
+      # ms/land-check.sh lands only a head with this artifact from a
+      # successful run of this workflow on the default branch.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.test.outputs.result == 'pass'
+        with:
+          name: tested-${{ steps.get.outputs.sha }}
+          path: ${{ runner.temp }}/out/tested
+          retention-days: 30
+
+  fix-3:
+    needs: [find, test-2]
+    if: ${{ !cancelled() && needs.test-2.outputs.result == 'fail' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ms-agent
+    permissions:
+      contents: read
+    env:
+      GIT_CONFIG_COUNT: "4"
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
+      GIT_CONFIG_KEY_1: core.fsmonitor
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: commit.gpgsign
+      GIT_CONFIG_VALUE_2: "false"
+      GIT_CONFIG_KEY_3: core.pager
+      GIT_CONFIG_VALUE_3: cat
+      GIT_EDITOR: "true"
+      GIT_SEQUENCE_EDITOR: "true"
+    steps:
+      # The fork's own scripts, from the commit this workflow runs from: never
+      # from the sync tree, which upstream and the agent can change.
+      - name: Fork tooling
+        run: |
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sync-2
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: errors-2
+          path: ${{ runner.temp }}/in
+
+      - name: Get the sync branch
+        id: get
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/in/stopped.tar" ]; then
+            tar -xf "$RUNNER_TEMP/in/stopped.tar" -C .
+            echo "mode=conflict" >> "$GITHUB_OUTPUT"
+          else
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            git bundle verify -q "$RUNNER_TEMP/in/sync-2.bundle"
+            git fetch -q "$RUNNER_TEMP/in/sync-2.bundle" "ms/sync:refs/heads/ms/sync"
+            git switch -q ms/sync
+            echo "mode=failure" >> "$GITHUB_OUTPUT"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          echo .ms-notes.md >> .git/info/exclude
+
+      - name: Install the Claude CLI
+        run: npm install -g --no-fund --no-audit @anthropic-ai/claude-code@2.1.326
+
+      - name: Run the agent
+        env:
+          # ms/sync-agent.sh hands it to the CLI alone, never to git.
+          MS_CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          DISABLE_AUTOUPDATER: "1"
+          MODE: ${{ steps.get.outputs.mode }}
+          ERRORS: ${{ runner.temp }}/in/errors-2.txt
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: PROMPT="$RUNNER_TEMP/trusted/ms/sync-agent-prompt.md" "$RUNNER_TEMP/trusted/ms/sync-agent.sh" "$MODE"
+
+      - name: Save the agent's notes
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          if [ -f .ms-notes.md ] && [ ! -L .ms-notes.md ]; then cp .ms-notes.md "$RUNNER_TEMP/out/notes-3.md"
+          else echo "- The agent wrote no notes." > "$RUNNER_TEMP/out/notes-3.md"; fi
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: notes-3
+          path: ${{ runner.temp }}/out/notes-3.md
+          retention-days: 30
+
+      - name: Check what the agent left
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [ ! -d .git/rebase-merge ] && [ ! -d .git/rebase-apply ] || fail "a rebase is still in progress"
+          [ "$(git symbolic-ref --short HEAD)" = ms/sync ] || fail "ms/sync is not checked out"
+          [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "the agent left uncommitted changes"
+          ! git ls-files --error-unmatch .ms-notes.md >/dev/null 2>&1 || fail "the agent committed .ms-notes.md"
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+          git bundle create -q "$RUNNER_TEMP/out/sync-3.bundle" ms/sync "^$NEW_BASE"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sync-3
+          path: ${{ runner.temp }}/out/sync-3.bundle
+          retention-days: 7
+
+  test-3:
+    needs: [find, fix-3]
+    if: ${{ !cancelled() && needs.fix-3.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions: {}
+    outputs:
+      result: ${{ steps.test.outputs.result }}
+      sha: ${{ steps.get.outputs.sha }}
+      tree: ${{ steps.get.outputs.tree }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: needs.find.outputs.action == 'sync'
+        with:
+          name: sync-3
+          path: ${{ runner.temp }}/in
+
+      # The guard runs here, before any upstream code: tested-<sha> then also
+      # means the fork commits and tooling match the source.
+      - name: Get the sync branch
+        id: get
+        env:
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          RETEST_SHA: ${{ needs.find.outputs.retest_sha }}
+        run: |
+          set -euo pipefail
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+          if [ -n "$RETEST_SHA" ]; then
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q origin "$RETEST_SHA"
+            git switch -q -C ms/sync "$RETEST_SHA"
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            OLD_BASE="$(git merge-base "$SOURCE_SHA" "$NEW_BASE")"
+          else
+            git clone -q "https://github.com/$REPO.git" .
+            git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+            git bundle verify -q "$RUNNER_TEMP/in/sync-3.bundle"
+            git fetch -q "$RUNNER_TEMP/in/sync-3.bundle" "ms/sync:refs/heads/ms/sync"
+            git switch -q ms/sync
+          fi
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+
+      - name: Test
+        id: test
+        env:
+          BASE: ${{ needs.find.outputs.new_base }}
+          SHA: ${{ steps.get.outputs.sha }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"; logs="$RUNNER_TEMP/logs"
+          mkdir -p "$out" "$logs"
+          failed=(); failed_logs=()
+          # The format check reads the worktree, so it runs before the tests can
+          # change it.
+          if ! ms/sync-check.sh fmt "$BASE" > "$logs/fmt.log" 2>&1; then
+            failed+=("ms/sync-check.sh fmt $BASE"); failed_logs+=("$logs/fmt.log")
+          fi
+          # Upstream's own macOS CI skips the live handoff tests.
+          if ! cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)' > "$logs/nextest.log" 2>&1; then
+            failed+=("cargo nextest run --locked --no-fail-fast --retries 1 -E 'not binary(live_handoff)'"); failed_logs+=("$logs/nextest.log")
+          fi
+          tail -40 "$logs/nextest.log"
+          for t in ms/tests/*.sh; do
+            log="$logs/$(basename "$t" .sh).log"
+            if ! bash "$t" > "$log" 2>&1; then failed+=("bash $t"); failed_logs+=("$log"); fi
+          done
+          # What passed must be the recorded tree, not one the tests rewrote.
+          git status --porcelain --untracked-files=no > "$logs/dirty.log"
+          if [ -s "$logs/dirty.log" ]; then
+            failed+=("the tests changed tracked files"); failed_logs+=("$logs/dirty.log")
+          fi
+          {
+            if [ "${#failed[@]}" -eq 0 ]; then
+              echo "All tests passed on $SHA."
+            else
+              echo "Failed on $SHA:"
+              printf -- '- %s\n' "${failed[@]}"
+              echo
+              grep -E '^[[:space:]]+(FAIL|TIMEOUT|SIGSEGV|SIGABRT)[[:space:]]' "$logs/nextest.log" | sort -u || true
+              for i in "${!failed[@]}"; do
+                echo
+                echo "== ${failed[$i]} (last 200 lines) =="
+                tail -200 "${failed_logs[$i]}"
+              done
+            fi
+          } > "$out/errors-3.txt"
+          if [ "${#failed[@]}" -eq 0 ]; then
+            echo "$SHA" > "$out/tested"
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+          head -20 "$out/errors-3.txt"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && steps.test.outputs.result != '' }}
+        with:
+          name: errors-3
+          path: ${{ runner.temp }}/out/errors-3.txt
+          retention-days: 30
+
+      # ms/land-check.sh lands only a head with this artifact from a
+      # successful run of this workflow on the default branch.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.test.outputs.result == 'pass'
+        with:
+          name: tested-${{ steps.get.outputs.sha }}
+          path: ${{ runner.temp }}/out/tested
+          retention-days: 30
+
+  # Holds the push token and runs no upstream code: it checks the tested
+  # bundle against the source with the fork's own guard, pushes exactly the
+  # tested commit, and opens or refreshes the PR as github-actions.
+  publish:
+    needs: [find, test-0, test-1, test-2, test-3]
+    if: ${{ !cancelled() && inputs.dry_run != true && needs.find.outputs.action == 'sync' && ((needs.test-0.result == 'success' && needs.test-0.outputs.result == 'pass') || (needs.test-1.result == 'success' && needs.test-1.outputs.result == 'pass') || (needs.test-2.result == 'success' && needs.test-2.outputs.result == 'pass') || (needs.test-3.result == 'success' && needs.test-3.outputs.result != '')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ms-land
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Pick the last test
+        id: last
+        env:
+          R0: ${{ needs.test-0.outputs.result }}
+          R1: ${{ needs.test-1.outputs.result }}
+          R2: ${{ needs.test-2.outputs.result }}
+          R3: ${{ needs.test-3.outputs.result }}
+          S0: ${{ needs.test-0.outputs.sha }}
+          S1: ${{ needs.test-1.outputs.sha }}
+          S2: ${{ needs.test-2.outputs.sha }}
+          S3: ${{ needs.test-3.outputs.sha }}
+          T0: ${{ needs.test-0.outputs.tree }}
+          T1: ${{ needs.test-1.outputs.tree }}
+          T2: ${{ needs.test-2.outputs.tree }}
+          T3: ${{ needs.test-3.outputs.tree }}
+          J0: ${{ needs.test-0.result }}
+          J1: ${{ needs.test-1.result }}
+          J2: ${{ needs.test-2.result }}
+          J3: ${{ needs.test-3.result }}
+        run: |
+          set -euo pipefail
+          for n in 3 2 1 0; do
+            r="R$n"; s="S$n"; t="T$n"; j="J$n"
+            [ -n "${!r}" ] && [ "${!j}" = success ] || continue
+            printf 'n=%s\nresult=%s\nsha=%s\ntree=%s\n' "$n" "${!r}" "${!s}" "${!t}" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          done
+          echo "::error::no test job reported a result"; exit 1
+      # The fork's own scripts, from the commit this workflow runs from: never
+      # from the sync tree, which upstream and the agent can change.
+      - name: Fork tooling
+        run: |
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sync-${{ steps.last.outputs.n }}
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: errors-${{ steps.last.outputs.n }}
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.last.outputs.n != '0'
+        with:
+          pattern: notes-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/notes
+
+      - name: Get the tested commit
+        env:
+          N: ${{ steps.last.outputs.n }}
+          TESTED_SHA: ${{ steps.last.outputs.sha }}
+          TESTED_TREE: ${{ steps.last.outputs.tree }}
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          git clone -q "https://github.com/$REPO.git" .
+          git fetch -q --no-tags "$UPSTREAM" "$NEW_BASE"
+          git bundle verify -q "$RUNNER_TEMP/in/sync-$N.bundle"
+          git fetch -q "$RUNNER_TEMP/in/sync-$N.bundle" "ms/sync:refs/heads/ms/sync"
+          git switch -q ms/sync
+          [ "$(git rev-parse ms/sync)" = "$TESTED_SHA" ] || { echo "::error::the bundle is not the commit test-$N tested"; exit 1; }
+          [ "$(git rev-parse 'ms/sync^{tree}')" = "$TESTED_TREE" ] || { echo "::error::the bundle is not the tree test-$N tested"; exit 1; }
+
+      - name: Guard the fork commits and tooling
+        env:
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          "$RUNNER_TEMP/trusted/ms/sync-check.sh" guard "$OLD_BASE" "$SOURCE_SHA" "$NEW_BASE" ms/sync
+
+      - name: Push ms/sync
+        env:
+          # A fine-grained token for this repo only: Contents and Workflows
+          # write, since upstream's commits change .github/workflows.
+          PUSH_TOKEN: ${{ secrets.MS_PUSH_TOKEN }}
+          SYNC_HEAD: ${{ needs.find.outputs.sync_head }}
+          TESTED_SHA: ${{ steps.last.outputs.sha }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+        run: |
+          set -euo pipefail
+          # ms/sync-base, the PR's base, is upstream master: the PR shows only
+          # the fork commits.
+          git push -q --atomic --force-with-lease="refs/heads/ms/sync:$SYNC_HEAD" \
+            "https://x-access-token:${PUSH_TOKEN}@github.com/$REPO.git" \
+            "$TESTED_SHA:refs/heads/ms/sync" "+$NEW_BASE:refs/heads/ms/sync-base"
+
+      - name: Open or refresh the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.find.outputs.source }}
+          SOURCE_SHA: ${{ needs.find.outputs.source_sha }}
+          OLD_BASE: ${{ needs.find.outputs.old_base }}
+          NEW_BASE: ${{ needs.find.outputs.new_base }}
+          OLD_VERSION: ${{ needs.find.outputs.old_version }}
+          NEW_VERSION: ${{ needs.find.outputs.new_version }}
+          TARGET: ${{ needs.find.outputs.target }}
+          PR: ${{ needs.find.outputs.pr }}
+          SYNC_SHA: ${{ steps.last.outputs.sha }}
+          TEST_RESULT: ${{ steps.last.outputs.result }}
+          N: ${{ steps.last.outputs.n }}
+        run: |
+          set -euo pipefail
+          export NOTES_DIR="$RUNNER_TEMP/rounds" TEST_LOG="$RUNNER_TEMP/in/errors-$N.txt"
+          mkdir -p "$NOTES_DIR"
+          for f in "$RUNNER_TEMP"/notes/notes-*.md; do
+            [ -f "$f" ] || continue
+            n="${f##*notes-}"; cp "$f" "$NOTES_DIR/round-$n"
+          done
+          "$RUNNER_TEMP/trusted/ms/sync-pr.sh"

@@ -1,0 +1,108 @@
+name: ms-sync-land
+
+# Lands an approved sync PR. ms-sync-signal dispatches it on the default branch,
+# so this file is the fork's own; it trusts nothing from the signal and re-reads
+# every fact with ms/land-check.sh before the push token is used.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The sync PR number
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-sync-land
+  cancel-in-progress: false
+
+env:
+  REPO: ${{ github.repository }}
+
+jobs:
+  land:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ms-land
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: write
+    steps:
+      - name: Fork tooling
+        run: |
+          git clone -q --no-checkout "https://github.com/$REPO.git" "$RUNNER_TEMP/trusted"
+          git -C "$RUNNER_TEMP/trusted" checkout -q --detach "$GITHUB_SHA"
+
+      - name: Check the approval
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/trusted/ms/land-check.sh" "$PR" > land.out
+          cat land.out
+          cat land.out >> "$GITHUB_OUTPUT"
+
+      # Pushes the exact head land-check approved, with a lease on the source
+      # sha it saw: a branch that moved since is refused, not overwritten. A new
+      # version lands on a new branch, which must not exist yet.
+      - name: Land the sync
+        env:
+          PUSH_TOKEN: ${{ secrets.MS_PUSH_TOKEN }}
+          SOURCE: ${{ steps.check.outputs.source }}
+          SOURCE_SHA: ${{ steps.check.outputs.source_sha }}
+          TARGET: ${{ steps.check.outputs.target }}
+          HEAD: ${{ steps.check.outputs.head }}
+          CREATE: ${{ steps.check.outputs.create }}
+        run: |
+          set -euo pipefail
+          git init -q land
+          cd land
+          git fetch -q --no-tags "https://github.com/$REPO.git" "$HEAD"
+          url="https://x-access-token:${PUSH_TOKEN}@github.com/$REPO.git"
+          if [ "$CREATE" = yes ]; then
+            git push -q --force-with-lease="refs/heads/$TARGET:" "$url" "$HEAD:refs/heads/$TARGET"
+          else
+            git push -q --force-with-lease="refs/heads/$SOURCE:$SOURCE_SHA" "$url" "$HEAD:refs/heads/$SOURCE"
+          fi
+
+      # Released before the PR is told, so a failed comment cannot leave a
+      # landed sync unreleased. A failure after the push is recovered by hand:
+      # gh workflow run ms-release.yml --ref <target> -f branch=<target> -f expect_sha=<head>.
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ steps.check.outputs.target }}
+          HEAD: ${{ steps.check.outputs.head }}
+        run: gh workflow run ms-release.yml -R "$REPO" --ref "$TARGET" -f branch="$TARGET" -f expect_sha="$HEAD"
+
+      - name: Tell the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          TARGET: ${{ steps.check.outputs.target }}
+          HEAD: ${{ steps.check.outputs.head }}
+          CREATE: ${{ steps.check.outputs.create }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Landed \`${HEAD:0:8}\` on \`$TARGET\` ([run]($RUN_URL)). Requested ms-release for the next \`-ms.N\` build; check its run, which refuses if \`$TARGET\` has moved past \`${HEAD:0:8}\`."
+            if [ "$CREATE" = yes ]; then
+              echo
+              echo "This sync moved to a new upstream version, so it landed on the new branch \`$TARGET\`. Switch the default branch so next Monday's run starts from it:"
+              echo
+              echo "\`\`\`bash"
+              echo "gh repo edit $REPO --default-branch $TARGET"
+              echo "\`\`\`"
+            fi
+          } > comment.md
+          gh pr comment "$PR" -R "$REPO" --body-file comment.md
+          # The PR's base is ms/sync-base, never the branch it lands on.
+          gh pr close "$PR" -R "$REPO"

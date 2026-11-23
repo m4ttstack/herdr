@@ -11,6 +11,7 @@ A fork of [herdrdev/herdr](https://github.com/herdrdev/herdr) 0.9.5 that mattsta
 - **Gate blocked state.** `herdr pane report-blocker` and `clear-blocker` let a tool other than the agent's integration show a pane as blocked while it waits on a person, such as a mattstack gate form.
 - **Clipboard.** A pane program's OSC 52 copy also reaches the session-control clients attached to that pane as a `terminal.clipboard` record, so Flock can copy it on the Mac you are using even when the server runs on another machine.
 - **Updates come from this fork.** `herdr update` installs only this fork's releases, never stock herdr. There is no preview channel.
+- **Weekly upstream sync.** Every Monday a workflow rebases the fork onto upstream `master`, tests it, and opens a sync PR. When the rebase conflicts or a test fails, an agent fixes it in up to three rounds. Approving the PR lands it on the fork branch and publishes the next `-ms.N` build.
 
 ## Installation
 
