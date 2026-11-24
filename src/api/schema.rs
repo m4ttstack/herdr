@@ -126,6 +126,8 @@ operations::define_operations! {
     PaneReportMetadata(PaneReportMetadataParams) => "pane.report_metadata", true, false;
     PaneClearAgentAuthority(PaneClearAgentAuthorityParams) => "pane.clear_agent_authority", true, false;
     PaneReleaseAgent(PaneReleaseAgentParams) => "pane.release_agent", true, false;
+    PaneReportBlocker(PaneReportBlockerParams) => "pane.report_blocker", true, false;
+    PaneClearBlocker(PaneClearBlockerParams) => "pane.clear_blocker", true, false;
     PaneClose(PaneTarget) => "pane.close", true, true;
     PopupClose(EmptyParams) => "popup.close", true, false;
     EventsSubscribe(EventsSubscribeParams) => "events.subscribe", false, false;
