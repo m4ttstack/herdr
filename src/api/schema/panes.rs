@@ -495,6 +495,26 @@ crate::cli::projection::cli_params! {
     }
 }
 
+crate::cli::projection::cli_params! {
+    /// Shows an idle pane as blocked while a tool other than the agent's
+    /// integration waits on a person. Each source holds at most one blocker.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct PaneReportBlockerParams => PaneReportBlockerProjection {
+        pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
+        pub source: String => Field::new(String::new()).input(binding::source()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message: Option<String> => Field::new(None).input(binding::optional_text("message", "TEXT")),
+    }
+}
+
+crate::cli::projection::cli_params! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct PaneClearBlockerParams => PaneClearBlockerProjection {
+        pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
+        pub source: String => Field::new(String::new()).input(binding::source()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneInfo {
     pub pane_id: String,

@@ -197,6 +197,8 @@ mod tests {
             "pane.report_metadata",
             "pane.clear_agent_authority",
             "pane.release_agent",
+            "pane.report_blocker",
+            "pane.clear_blocker",
             "pane.close",
             "popup.close",
             "plugin.unlink",

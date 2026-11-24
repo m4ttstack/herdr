@@ -722,6 +722,30 @@ pub(super) const LEAVES: &[Leaf] = &[
         },
     },
     Leaf {
+        name: "report-blocker",
+        about: "Show the pane as blocked while a tool waits on a person",
+        id: "cli:request",
+        output: Output::Quiet,
+        arguments: PaneReportBlockerProjection::arguments,
+        method: |matches| {
+            let mut params = PaneReportBlockerProjection::from_matches(matches)?;
+            params.source = super::source(params.source)?;
+            Ok(Method::PaneReportBlocker(params))
+        },
+    },
+    Leaf {
+        name: "clear-blocker",
+        about: "Lift a tool's blocker from the pane",
+        id: "cli:request",
+        output: Output::Quiet,
+        arguments: PaneClearBlockerProjection::arguments,
+        method: |matches| {
+            let mut params = PaneClearBlockerProjection::from_matches(matches)?;
+            params.source = super::source(params.source)?;
+            Ok(Method::PaneClearBlocker(params))
+        },
+    },
+    Leaf {
         name: "report-metadata",
         about: "Report display-only pane metadata",
         id: "cli:request",

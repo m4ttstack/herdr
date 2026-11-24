@@ -513,6 +513,8 @@ mod tests {
             ),
             (&["pane", "release-agent"][..], &["source", "agent"][..]),
             (&["pane", "report-metadata"][..], &["source"][..]),
+            (&["pane", "report-blocker"][..], &["source"][..]),
+            (&["pane", "clear-blocker"][..], &["source"][..]),
         ] {
             let cmd = command_path(&super::command(), path).clone();
             for option in options {
