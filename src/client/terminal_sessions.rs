@@ -181,6 +181,12 @@ fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<()> {
                 stdout.write_all(b"\n")?;
                 stdout.flush()?;
             }
+            Ok(ServerMessage::Clipboard { data }) => {
+                let line = terminal_session_clipboard_line(data);
+                serde_json::to_writer(&mut stdout, &line)?;
+                stdout.write_all(b"\n")?;
+                stdout.flush()?;
+            }
             Ok(ServerMessage::Graphics { .. }) => {}
             Ok(_) => {}
             Err(protocol::FramingError::UnexpectedEof) => return Ok(()),
@@ -264,6 +270,16 @@ pub(super) fn terminal_session_mouse_capture_line(
         "type": "terminal.mouse_capture",
         "enabled": enabled,
         "sgr_pixels": sgr_pixels,
+    })
+}
+
+/// The `terminal.clipboard` record a control client prints when the attached
+/// pane's program writes the clipboard with OSC 52. `bytes` stays base64, as
+/// the server sent it.
+pub(super) fn terminal_session_clipboard_line(data: String) -> serde_json::Value {
+    serde_json::json!({
+        "type": "terminal.clipboard",
+        "bytes": data,
     })
 }
 

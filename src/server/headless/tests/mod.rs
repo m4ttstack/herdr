@@ -7211,6 +7211,7 @@ fn clipboard_write_targets_foreground_client_only() {
     server.sync_foreground_client_state();
 
     let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id: crate::layout::PaneId::from_raw(1),
         content: b"test".to_vec(),
     });
 
@@ -7237,6 +7238,7 @@ fn clipboard_write_without_foreground_client_does_not_change_visual_state() {
     server.foreground_client_id = None;
 
     let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id: crate::layout::PaneId::from_raw(1),
         content: b"test".to_vec(),
     });
 
@@ -7263,6 +7265,7 @@ fn clipboard_write_failed_foreground_send_removes_client_without_visual_change()
     server.foreground_client_id = Some(1);
 
     let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id: crate::layout::PaneId::from_raw(1),
         content: b"test".to_vec(),
     });
 
@@ -7271,6 +7274,78 @@ fn clipboard_write_failed_foreground_send_removes_client_without_visual_change()
         !server.clients.contains_key(&1),
         "failed targeted send should remove the broken foreground client"
     );
+}
+
+#[test]
+fn clipboard_write_reaches_the_panes_session_controllers() {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("test");
+    let pane_id = workspace.tabs[0].root_pane;
+    let terminal_id = workspace
+        .terminal_id(pane_id)
+        .expect("terminal id")
+        .to_string();
+    server.app.state.workspaces = vec![workspace];
+    server.foreground_client_id = None;
+
+    let (controller_tx, controller_control, _controller_frames) = test_client_writer();
+    let (observer_tx, observer_control, _observer_frames) = test_client_writer();
+    let (other_tx, other_control, _other_frames) = test_client_writer();
+    for (client_id, mode, writer) in [
+        (
+            1,
+            ClientConnectionMode::TerminalAttach {
+                terminal_id: terminal_id.clone(),
+            },
+            controller_tx,
+        ),
+        (
+            2,
+            ClientConnectionMode::TerminalObserve {
+                terminal_id: terminal_id.clone(),
+            },
+            observer_tx,
+        ),
+        (
+            3,
+            ClientConnectionMode::TerminalAttach {
+                terminal_id: "term_other".into(),
+            },
+            other_tx,
+        ),
+    ] {
+        server.clients.insert(
+            client_id,
+            ClientConnection::new_with_mode(
+                mode,
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                client_id,
+                RenderEncoding::TerminalAnsi,
+                Some(writer),
+            ),
+        );
+    }
+
+    let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id,
+        content: b"test".to_vec(),
+    });
+
+    assert!(!changed);
+    assert_eq!(
+        read_server_message(
+            controller_control
+                .recv_timeout(Duration::from_millis(100))
+                .expect("controller clipboard message")
+        ),
+        ServerMessage::Clipboard {
+            data: "dGVzdA==".into()
+        }
+    );
+    for receiver in [observer_control, other_control] {
+        assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err());
+    }
 }
 
 #[test]
