@@ -1834,6 +1834,29 @@ impl HeadlessServer {
         self.send_to_client(client_id, msg)
     }
 
+    /// Sends a message to every session-control client attached to the
+    /// terminal behind `pane_id`. Observers are left out: they only watch.
+    fn send_to_pane_controllers(&mut self, pane_id: crate::layout::PaneId, msg: ServerMessage) {
+        let Some(terminal_id) = self
+            .app
+            .find_pane(pane_id)
+            .map(|(_, pane)| pane.attached_terminal_id.to_string())
+        else {
+            return;
+        };
+        let controllers: Vec<u64> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| {
+                matches!(&client.mode, ClientConnectionMode::TerminalAttach { terminal_id: attached } if *attached == terminal_id)
+            })
+            .map(|(&client_id, _)| client_id)
+            .collect();
+        for client_id in controllers {
+            self.send_to_client(client_id, msg.clone());
+        }
+    }
+
     /// Sends a message to a specific client. Returns false if the client
     /// was not found or the send failed (client removed).
     fn send_to_client(&mut self, client_id: u64, msg: ServerMessage) -> bool {

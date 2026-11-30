@@ -331,11 +331,15 @@ impl HeadlessServer {
                 }
                 false
             }
-            AppEvent::ClipboardWrite { content } => {
+            AppEvent::ClipboardWrite { pane_id, content } => {
                 // Clipboard writes are client-local side effects. Forward them only to
                 // the foreground client instead of broadcasting to every attached client.
+                // A session-control client is never foreground, so it also gets the
+                // writes of the pane it controls: its host may be the only one the
+                // user is at.
                 let data = base64::engine::general_purpose::STANDARD.encode(content.as_slice());
-                self.send_to_foreground_client(ServerMessage::Clipboard { data });
+                self.send_to_foreground_client(ServerMessage::Clipboard { data: data.clone() });
+                self.send_to_pane_controllers(*pane_id, ServerMessage::Clipboard { data });
                 false
             }
             AppEvent::StateChanged { pane_id, agent, .. } => {
@@ -704,7 +708,7 @@ impl HeadlessServer {
     ///
     /// The server has no host terminal or audio subsystem, so we:
     /// - Forward `ClipboardWrite` as `ServerMessage::Clipboard` to the
-    ///   foreground client only.
+    ///   foreground client and to the pane's session-control clients.
     /// - Detect when a sound would be played and forward as
     ///   `ServerMessage::Notify { kind: Sound }` to the foreground client.
     /// - Detect when a toast is set on AppState and forward as

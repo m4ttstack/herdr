@@ -9,6 +9,7 @@ A fork of [herdrdev/herdr](https://github.com/herdrdev/herdr) 0.9.5 that mattsta
 - **Theme timing and live-handoff restart.** Agents resume with the host theme once its whole theme line has landed, and the theme survives a live handoff to a new server.
 - **Kitty images.** Kitty graphics images reach session-control clients in terminal frames.
 - **Gate blocked state.** `herdr pane report-blocker` and `clear-blocker` let a tool other than the agent's integration show a pane as blocked while it waits on a person, such as a mattstack gate form.
+- **Clipboard.** A pane program's OSC 52 copy also reaches the session-control clients attached to that pane as a `terminal.clipboard` record, so Flock can copy it on the Mac you are using even when the server runs on another machine.
 - **Updates come from this fork.** `herdr update` installs only this fork's releases, never stock herdr. There is no preview channel.
 
 ## Installation
