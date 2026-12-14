@@ -688,6 +688,31 @@ fn all_bundled_manifests_parse_and_validate() {
     }
 }
 
+// Screens captured from Claude Code 2.1.346 (text replaced), plus the footers it
+// drew before 2.1.339. The folder a screen sits in is the state it must read as.
+#[test]
+fn claude_question_forms_read_blocked_until_answered() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/detect/manifest/fixtures/claude-2.1.346");
+    with_manifest_dirs("claude-questions", || {
+        for (folder, state) in [("blocked", AgentState::Blocked), ("idle", AgentState::Idle)] {
+            let mut read = 0;
+            for entry in std::fs::read_dir(fixtures.join(folder)).unwrap() {
+                let path = entry.unwrap().path();
+                let screen = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(
+                    explain(Agent::Claude, &screen).state,
+                    state,
+                    "{}",
+                    path.display()
+                );
+                read += 1;
+            }
+            assert!(read > 0, "no {folder} fixtures");
+        }
+    });
+}
+
 #[test]
 fn manifest_validation_rejects_unknown_fields_empty_rules_invalid_regions_and_regexes() {
     assert!(parse_manifest(

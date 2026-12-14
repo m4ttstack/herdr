@@ -1,7 +1,7 @@
 id = "claude"
-version = "2026.10.11.1"
+version = "2026.12.14.1"
 min_engine_version = 2
-updated_at = "2026-10-11T00:00:00Z"
+updated_at = "2026-12-14T00:00:00Z"
 aliases = ["claude-code"]
 
 [[rules]]
@@ -105,6 +105,29 @@ visible_blocker = true
 # After the name divider, accept only a counted task panel with marked rows
 # and optional pending overflow. Free-form activity can be newer output (#4573).
 regex = ['(?i)(?:^|\n)[ \t]*enter\s+to\s+(?:confirm|select\s+·\s+(?:(?:tab/arrow|arrow)\s+keys|arrows|↑/↓|↑↓)\s+to\s+navigate)\s+·\s+esc\s+to\s+cancel[ \t]*\n(?:[ \t]*\n)*[ \t]*─{3,}[^\n]*(?:\n(?:[ \t]*\n)*[ \t]+\d+ tasks? \(\d+ done, (?:\d+ in progress, )?\d+ open\)(?:\n[ \t]+[◻◼✔][ \t]+[^\n]+)+(?:\n[ \t]+…[ \t]+\+\d+[ \t]+pending)?)?(?:\n[ \t]*)*\z']
+
+[[rules]]
+id = "question_form"
+state = "blocked"
+priority = 980
+region = "after_last_horizontal_rule"
+visible_blocker = true
+# From 2.1.339 the question form leads with its navigate hint, says "space to
+# toggle" on a multi-select and "enter to submit" or "ctrl+g to edit in <editor>"
+# while an answer is typed, and drops whichever hints do not fit, "esc to
+# cancel" included in vim insert mode. The editor hint counts only after another
+# hint, because a plan prompt opens with it.
+regex = ['(?i)(?:^|\n)[ \t]*(?:-- [a-z][a-z ]* -- · )?(?:(?:[^\s·]+ to [^·\n]+ · )*(?:enter to (?:select|submit)|space to toggle) ·|(?:[^\s·]+ to [^·\n]+ · )+\S+ to edit in\b)']
+
+[[rules]]
+id = "question_form_named_session"
+state = "blocked"
+priority = 980
+region = "whole_recent"
+visible_blocker = true
+# The same footer above a named session's divider, wrapped onto at most one more
+# row, with nothing after the divider but a counted task panel.
+regex = ['(?i)(?:^|\n)[ \t]*(?:-- [a-z][a-z ]* -- · )?(?:(?:[^\s·]+ to [^·\n]+ · )*(?:enter to (?:select|submit)|space to toggle) ·|(?:[^\s·]+ to [^·\n]+ · )+\S+ to edit in\b)[^\n]*\n(?:[ \t]*[^\s─][^\n]*\n)?(?:[ \t]*(?:│[^\n]*)?\n)*[ \t]*─{3,}[^\n]*(?:\n(?:[ \t]*\n)*[ \t]+\d+ tasks? \(\d+ done, (?:\d+ in progress, )?\d+ open\)(?:\n[ \t]+[◻◼✔][ \t]+[^\n]+)+(?:\n[ \t]+…[ \t]+\+\d+[ \t]+pending(?:, \d+ completed)?)?)?(?:\n[ \t]*)*\z']
 
 [[rules]]
 id = "dynamic_workflow_prompt"
