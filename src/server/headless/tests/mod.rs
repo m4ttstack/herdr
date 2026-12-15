@@ -114,6 +114,9 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         #[cfg(unix)]
         next_client_id: 1,
         foreground_client_id: None,
+        terminal_attach_host_theme: None,
+        theme_waiting_resumes: HashMap::new(),
+        host_theme_settles_at: None,
         tab_geometry_controllers: HashMap::new(),
         popup_owner_tab_id: None,
         client_shell_boot_id: "test-boot".into(),
@@ -7208,6 +7211,7 @@ fn clipboard_write_targets_foreground_client_only() {
     server.sync_foreground_client_state();
 
     let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id: crate::layout::PaneId::from_raw(1),
         content: b"test".to_vec(),
     });
 
@@ -7234,6 +7238,7 @@ fn clipboard_write_without_foreground_client_does_not_change_visual_state() {
     server.foreground_client_id = None;
 
     let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id: crate::layout::PaneId::from_raw(1),
         content: b"test".to_vec(),
     });
 
@@ -7260,6 +7265,7 @@ fn clipboard_write_failed_foreground_send_removes_client_without_visual_change()
     server.foreground_client_id = Some(1);
 
     let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id: crate::layout::PaneId::from_raw(1),
         content: b"test".to_vec(),
     });
 
@@ -7268,6 +7274,78 @@ fn clipboard_write_failed_foreground_send_removes_client_without_visual_change()
         !server.clients.contains_key(&1),
         "failed targeted send should remove the broken foreground client"
     );
+}
+
+#[test]
+fn clipboard_write_reaches_the_panes_session_controllers() {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("test");
+    let pane_id = workspace.tabs[0].root_pane;
+    let terminal_id = workspace
+        .terminal_id(pane_id)
+        .expect("terminal id")
+        .to_string();
+    server.app.state.workspaces = vec![workspace];
+    server.foreground_client_id = None;
+
+    let (controller_tx, controller_control, _controller_frames) = test_client_writer();
+    let (observer_tx, observer_control, _observer_frames) = test_client_writer();
+    let (other_tx, other_control, _other_frames) = test_client_writer();
+    for (client_id, mode, writer) in [
+        (
+            1,
+            ClientConnectionMode::TerminalAttach {
+                terminal_id: terminal_id.clone(),
+            },
+            controller_tx,
+        ),
+        (
+            2,
+            ClientConnectionMode::TerminalObserve {
+                terminal_id: terminal_id.clone(),
+            },
+            observer_tx,
+        ),
+        (
+            3,
+            ClientConnectionMode::TerminalAttach {
+                terminal_id: "term_other".into(),
+            },
+            other_tx,
+        ),
+    ] {
+        server.clients.insert(
+            client_id,
+            ClientConnection::new_with_mode(
+                mode,
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                client_id,
+                RenderEncoding::TerminalAnsi,
+                Some(writer),
+            ),
+        );
+    }
+
+    let changed = server.handle_internal_event_with_forwarding(AppEvent::ClipboardWrite {
+        pane_id,
+        content: b"test".to_vec(),
+    });
+
+    assert!(!changed);
+    assert_eq!(
+        read_server_message(
+            controller_control
+                .recv_timeout(Duration::from_millis(100))
+                .expect("controller clipboard message")
+        ),
+        ServerMessage::Clipboard {
+            data: "dGVzdA==".into()
+        }
+    );
+    for receiver in [observer_control, other_control] {
+        assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err());
+    }
 }
 
 #[test]
@@ -8427,4 +8505,370 @@ fn no_handle_internal_event_bypass_in_module() {
              handle_internal_event_with_forwarding (bypass risk):\n  {}",
         bypass_lines.join("\n  ")
     );
+}
+
+#[test]
+fn terminal_attach_host_theme_applies_without_a_foreground_shell() {
+    let mut server = test_headless_server();
+    let mut client = ClientConnection::new(
+        (80, 24),
+        crate::kitty_graphics::HostCellSize::default(),
+        1,
+        RenderEncoding::SemanticFrame,
+        None,
+    );
+    client.mode = ClientConnectionMode::TerminalAttach {
+        terminal_id: "1".to_owned(),
+    };
+    server.clients.insert(1, client);
+    server.foreground_client_id = None;
+
+    let light = protocol::ClientHostColor {
+        r: 240,
+        g: 230,
+        b: 220,
+    };
+    server.handle_server_event(ServerEvent::ClientShellHostTheme {
+        client_id: 1,
+        update: protocol::ClientHostThemeUpdate::Appearance(protocol::ClientHostAppearance::Light),
+    });
+    assert!(
+        server.handle_server_event(ServerEvent::ClientShellHostTheme {
+            client_id: 1,
+            update: protocol::ClientHostThemeUpdate::DefaultColor {
+                kind: protocol::ClientHostDefaultColorKind::Background,
+                color: light,
+            },
+        })
+    );
+    assert_eq!(
+        server.app.state.host_terminal_theme.background,
+        Some(light.into())
+    );
+    assert_eq!(
+        server.app.state.host_terminal_appearance,
+        Some(crate::terminal_theme::HostAppearance::Light)
+    );
+    assert!(server.app.state.host_terminal_appearance_explicit);
+}
+
+fn terminal_attach_test_client() -> ClientConnection {
+    let mut client = ClientConnection::new(
+        (80, 24),
+        crate::kitty_graphics::HostCellSize::default(),
+        1,
+        RenderEncoding::SemanticFrame,
+        None,
+    );
+    client.mode = ClientConnectionMode::TerminalAttach {
+        terminal_id: "1".to_owned(),
+    };
+    client
+}
+
+#[test]
+fn terminal_attach_host_theme_merges_onto_the_current_theme() {
+    let mut server = test_headless_server();
+    let mut current = crate::terminal_theme::TerminalTheme::default();
+    current.foreground = Some(
+        protocol::ClientHostColor {
+            r: 205,
+            g: 214,
+            b: 244,
+        }
+        .into(),
+    );
+    current.background = Some(
+        protocol::ClientHostColor {
+            r: 30,
+            g: 30,
+            b: 46,
+        }
+        .into(),
+    );
+    current.palette[1] = current.foreground;
+    server.app.set_host_terminal_theme(current);
+    server.clients.insert(1, terminal_attach_test_client());
+    server.foreground_client_id = None;
+
+    server.handle_server_event(ServerEvent::ClientShellHostTheme {
+        client_id: 1,
+        update: protocol::ClientHostThemeUpdate::Appearance(protocol::ClientHostAppearance::Light),
+    });
+
+    assert_eq!(server.app.state.host_terminal_theme, current);
+    assert_eq!(
+        server.app.state.host_terminal_appearance,
+        Some(crate::terminal_theme::HostAppearance::Light)
+    );
+}
+
+#[test]
+fn terminal_attach_host_theme_returns_when_the_foreground_client_leaves() {
+    let mut server = test_headless_server();
+    server.clients.insert(1, terminal_attach_test_client());
+    server.foreground_client_id = None;
+    let light = protocol::ClientHostColor {
+        r: 239,
+        g: 241,
+        b: 245,
+    };
+    server.handle_server_event(ServerEvent::ClientShellHostTheme {
+        client_id: 1,
+        update: protocol::ClientHostThemeUpdate::Appearance(protocol::ClientHostAppearance::Light),
+    });
+    server.handle_server_event(ServerEvent::ClientShellHostTheme {
+        client_id: 1,
+        update: protocol::ClientHostThemeUpdate::DefaultColor {
+            kind: protocol::ClientHostDefaultColorKind::Background,
+            color: light,
+        },
+    });
+    let controller_theme = server.app.state.host_terminal_theme;
+
+    let mut shell = ClientConnection::new(
+        (80, 24),
+        crate::kitty_graphics::HostCellSize::default(),
+        2,
+        RenderEncoding::SemanticFrame,
+        None,
+    );
+    shell.mode = ClientConnectionMode::ClientShell;
+    shell.host_terminal_theme.background = Some(
+        protocol::ClientHostColor {
+            r: 30,
+            g: 30,
+            b: 46,
+        }
+        .into(),
+    );
+    shell.host_terminal_appearance = Some(crate::terminal_theme::HostAppearance::Dark);
+    let shell_theme = shell.host_terminal_theme;
+    server.clients.insert(2, shell);
+    server.foreground_client_id = Some(2);
+    server.sync_foreground_client_state();
+    assert_eq!(server.app.state.host_terminal_theme, shell_theme);
+
+    server.clients.remove(&2);
+    server.foreground_client_id = None;
+    server.sync_foreground_client_state();
+
+    assert_eq!(server.app.state.host_terminal_theme, controller_theme);
+    assert_eq!(
+        server.app.state.host_terminal_appearance,
+        Some(crate::terminal_theme::HostAppearance::Light)
+    );
+    assert!(server.app.state.host_terminal_appearance_explicit);
+}
+
+/// A restored terminal whose agent waits to be resumed, with no runtime yet
+/// and no view geometry, so only a terminal attach can start it.
+#[cfg(unix)]
+fn server_with_pending_agent_resume() -> (HeadlessServer, crate::terminal::TerminalId) {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("restored");
+    let pane_id = workspace.tabs[0].root_pane;
+    let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.active = Some(0);
+    server.app.state.ensure_test_terminals();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("test terminal should exist")
+        .pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+        agent: "codex".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+        dedupe_key: "herdr:codex\0codex\0Id\0codex-session".into(),
+    });
+    (server, terminal_id)
+}
+
+#[cfg(unix)]
+fn control_terminal(
+    server: &mut HeadlessServer,
+    client_id: u64,
+    terminal_id: &crate::terminal::TerminalId,
+) {
+    connect_pending_terminal_client(server, client_id);
+    assert!(
+        server.handle_server_event(ServerEvent::ClientControlTerminal {
+            client_id,
+            target: terminal_id.to_string(),
+            takeover: false,
+        })
+    );
+}
+
+#[cfg(unix)]
+const LIGHT_GROUND: protocol::ClientHostColor = protocol::ClientHostColor {
+    r: 239,
+    g: 241,
+    b: 245,
+};
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_attach_holds_an_agent_resume_until_the_controller_sends_its_theme() {
+    let (mut server, terminal_id) = server_with_pending_agent_resume();
+    control_terminal(&mut server, 7, &terminal_id);
+
+    assert!(server.app.terminal_runtimes.get(&terminal_id).is_none());
+    assert!(server.theme_waiting_resumes.contains_key(&terminal_id));
+
+    server.handle_server_event(ServerEvent::ClientShellHostTheme {
+        client_id: 7,
+        update: protocol::ClientHostThemeUpdate::Appearance(protocol::ClientHostAppearance::Light),
+    });
+    let background = protocol::ClientHostThemeUpdate::DefaultColor {
+        kind: protocol::ClientHostDefaultColorKind::Background,
+        color: LIGHT_GROUND,
+    };
+    assert!(
+        server.handle_server_event(ServerEvent::ClientShellHostTheme {
+            client_id: 7,
+            update: background,
+        })
+    );
+    server.handle_scheduled_tasks_headless(Instant::now(), false);
+    assert!(
+        server.app.terminal_runtimes.get(&terminal_id).is_none(),
+        "the background alone is not the whole line"
+    );
+    assert!(
+        server.handle_server_event(ServerEvent::ClientShellHostTheme {
+            client_id: 7,
+            update: protocol::ClientHostThemeUpdate::DefaultColor {
+                kind: protocol::ClientHostDefaultColorKind::Foreground,
+                color: DARK_TEXT,
+            },
+        })
+    );
+    let settles = server
+        .host_theme_settles_at
+        .expect("a theme update should set the settle time");
+    assert_eq!(server.next_theme_waiting_resume_deadline(), Some(settles));
+    server.handle_scheduled_tasks_headless(settles - Duration::from_millis(1), false);
+    assert!(server.app.terminal_runtimes.get(&terminal_id).is_none());
+
+    assert!(server.handle_scheduled_tasks_headless(settles, false));
+    assert!(server.app.terminal_runtimes.get(&terminal_id).is_some());
+    assert_eq!(
+        server.app.state.host_terminal_theme.foreground,
+        Some(DARK_TEXT.into()),
+        "the agent starts with the whole line applied"
+    );
+    assert!(server.theme_waiting_resumes.is_empty());
+    assert!(server
+        .app
+        .state
+        .terminals
+        .get(&terminal_id)
+        .expect("test terminal should still exist")
+        .pending_agent_resume_plan
+        .is_none());
+    shutdown_test_runtimes(&mut server);
+}
+
+#[cfg(unix)]
+const DARK_TEXT: protocol::ClientHostColor = protocol::ClientHostColor {
+    r: 76,
+    g: 79,
+    b: 105,
+};
+
+/// A line carrying only a background still releases the resume once it has
+/// settled, well before the deadline.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_partial_theme_line_releases_a_held_resume_once_it_settles() {
+    let (mut server, terminal_id) = server_with_pending_agent_resume();
+    control_terminal(&mut server, 7, &terminal_id);
+    let deadline = server.theme_waiting_resumes[&terminal_id].deadline;
+
+    server.handle_server_event(ServerEvent::ClientShellHostTheme {
+        client_id: 7,
+        update: protocol::ClientHostThemeUpdate::DefaultColor {
+            kind: protocol::ClientHostDefaultColorKind::Background,
+            color: LIGHT_GROUND,
+        },
+    });
+    let settles = server.host_theme_settles_at.expect("settle time");
+    assert!(settles < deadline);
+
+    assert!(server.handle_scheduled_tasks_headless(settles, false));
+    assert!(server.app.terminal_runtimes.get(&terminal_id).is_some());
+    shutdown_test_runtimes(&mut server);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_held_back_agent_resume_starts_at_its_deadline_without_a_theme() {
+    let (mut server, terminal_id) = server_with_pending_agent_resume();
+    control_terminal(&mut server, 7, &terminal_id);
+    let deadline = server.theme_waiting_resumes[&terminal_id].deadline;
+    assert!(deadline > Instant::now());
+    assert_eq!(server.next_theme_waiting_resume_deadline(), Some(deadline));
+
+    server.handle_scheduled_tasks_headless(deadline - Duration::from_millis(1), false);
+    assert!(server.app.terminal_runtimes.get(&terminal_id).is_none());
+
+    assert!(server.handle_scheduled_tasks_headless(deadline, false));
+    assert!(server.app.terminal_runtimes.get(&terminal_id).is_some());
+    assert!(server.theme_waiting_resumes.is_empty());
+    shutdown_test_runtimes(&mut server);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_attach_resumes_at_once_when_the_session_has_a_theme() {
+    let (mut server, terminal_id) = server_with_pending_agent_resume();
+    let mut theme = crate::terminal_theme::TerminalTheme::default();
+    theme.background = Some(LIGHT_GROUND.into());
+    server.app.set_host_terminal_theme(theme);
+
+    control_terminal(&mut server, 7, &terminal_id);
+
+    assert!(server.app.terminal_runtimes.get(&terminal_id).is_some());
+    assert!(server.theme_waiting_resumes.is_empty());
+    shutdown_test_runtimes(&mut server);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_controller_theme_crosses_a_handoff() {
+    let mut theme = crate::terminal_theme::TerminalTheme::default();
+    theme.foreground = Some(crate::terminal_theme::RgbColor {
+        r: 76,
+        g: 79,
+        b: 105,
+    });
+    theme.background = Some(LIGHT_GROUND.into());
+    theme.palette[4] = Some(crate::terminal_theme::RgbColor {
+        r: 30,
+        g: 102,
+        b: 245,
+    });
+    let applied = TerminalAttachHostTheme {
+        theme,
+        appearance: Some(crate::terminal_theme::HostAppearance::Light),
+        appearance_explicit: true,
+    };
+    let encoded = serde_json::to_vec(&applied.to_handoff()).expect("theme should serialize");
+    let carried: crate::server::handoff::HandoffHostTheme =
+        serde_json::from_slice(&encoded).expect("theme should deserialize");
+    assert_eq!(TerminalAttachHostTheme::from_handoff(&carried), applied);
+
+    let mut imported = test_headless_server();
+    imported.restore_handed_off_host_theme(&carried);
+
+    assert_eq!(imported.terminal_attach_host_theme, Some(applied));
+    assert_eq!(imported.app.state.host_terminal_theme, theme);
+    assert_eq!(
+        imported.app.state.host_terminal_appearance,
+        Some(crate::terminal_theme::HostAppearance::Light)
+    );
+    assert!(imported.app.state.host_terminal_appearance_explicit);
 }

@@ -109,6 +109,9 @@ fn apply_pane_terminal_env(cmd: &mut CommandBuilder) {
     cmd.env("COLORTERM", PANE_COLORTERM);
     cmd.env("TERM_PROGRAM", "herdr");
     cmd.env("TERM_PROGRAM_VERSION", crate::build_info::version());
+    // Marks a server that sends session-control clients their kitty images;
+    // the version string cannot tell this build from upstream.
+    cmd.env("HERDR_SESSION_CONTROL_IMAGES", "1");
     // fish only skips its own resize repaint for terminals it recognizes as
     // reflowing. Herdr reflows too, and the competing repaint glues prompt copies.
     // Match the exact casing: Windows env keys are case-insensitive here, but
@@ -2679,7 +2682,9 @@ impl PaneRuntime {
                     publish_reported_cwd(pane_id, cwd, &reported_cwd, &read_events);
                 }
                 for content in result.clipboard_writes {
-                    if let Err(err) = read_events.try_send(AppEvent::ClipboardWrite { content }) {
+                    if let Err(err) =
+                        read_events.try_send(AppEvent::ClipboardWrite { pane_id, content })
+                    {
                         warn!(
                             pane = pane_id.raw(),
                             err = %err,
@@ -2891,7 +2896,8 @@ impl PaneRuntime {
                     publish_reported_cwd(pane_id, cwd, &reported_cwd, &events);
                 }
                 for content in result.clipboard_writes {
-                    if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
+                    if let Err(err) = events.try_send(AppEvent::ClipboardWrite { pane_id, content })
+                    {
                         warn!(
                             pane = pane_id.raw(),
                             err = %err,
@@ -4492,6 +4498,10 @@ mod tests {
         assert_eq!(
             cmd.get_env("TERM_PROGRAM_VERSION"),
             Some(OsStr::new(&crate::build_info::version()))
+        );
+        assert_eq!(
+            cmd.get_env("HERDR_SESSION_CONTROL_IMAGES"),
+            Some(OsStr::new("1"))
         );
     }
 

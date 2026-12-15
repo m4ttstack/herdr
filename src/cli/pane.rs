@@ -217,6 +217,45 @@ mod tests {
             .request(&args(values))
     }
 
+    #[test]
+    fn blocker_commands_refuse_what_the_gate_form_never_sends() {
+        for (name, values) in [
+            (
+                "clear-blocker",
+                &["w1:p2", "--source", "mattstack:gate", "--message", "x"][..],
+            ),
+            (
+                "clear-blocker",
+                &["w1:p2", "--source", "mattstack:gate", "--message=x"][..],
+            ),
+            (
+                "report-blocker",
+                &["w1:p2", "--source", "mattstack:gate", "--json"][..],
+            ),
+            (
+                "clear-blocker",
+                &["w1:p2", "--source", "mattstack:gate", "--seq", "3"][..],
+            ),
+            ("clear-blocker", &["--source", "mattstack:gate"][..]),
+            (
+                "clear-blocker",
+                &["w1:p2", "w1:p3", "--source", "mattstack:gate"][..],
+            ),
+            (
+                "report-blocker",
+                &["w1:p2", "--source", "g", "--message", "a", "b"][..],
+            ),
+            ("report-blocker", &["w1:p2", "--message", "plan-review"][..]),
+            ("clear-blocker", &["w1:p2", "--source", "  "][..]),
+            ("clear-blocker", &["w1:p2", "--source"][..]),
+        ] {
+            assert!(
+                request(name, values).is_err(),
+                "herdr pane {name} {values:?} should be refused"
+            );
+        }
+    }
+
     fn parse_pane_split_args(
         values: &[&str],
         caller: Option<&str>,
@@ -404,6 +443,26 @@ mod tests {
                 "cli:request",
                 "pane.release_agent",
                 json!({"pane_id": "pane", "source": "hook", "agent": "a"}),
+            ),
+            (
+                "report-blocker",
+                vec![
+                    "pane",
+                    "--source",
+                    " mattstack:gate ",
+                    "--message",
+                    "-2 checks failing",
+                ],
+                "cli:request",
+                "pane.report_blocker",
+                json!({"pane_id": "pane", "source": "mattstack:gate", "message": "-2 checks failing"}),
+            ),
+            (
+                "clear-blocker",
+                vec!["pane", "--source=mattstack:gate"],
+                "cli:request",
+                "pane.clear_blocker",
+                json!({"pane_id": "pane", "source": "mattstack:gate"}),
             ),
             (
                 "report-metadata",
@@ -1021,6 +1080,8 @@ mod tests {
             "report-agent",
             "report-agent-session",
             "release-agent",
+            "report-blocker",
+            "clear-blocker",
             "report-metadata",
         ] {
             assert_eq!(run_pane_command(&args(&[name])).unwrap(), 2);
